@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.robby-seventeen.terppilot",
+  "name": "TerpPilot Bar",
+  "version": "0.1.0",
+  "author": "robby-seventeen",
+  "license": "MIT",
+  "description": "Unofficial. Shows what TerpPilot is doing and controls it from the bar.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "TerpWidget.qml" },
+  "barWidget": {
+    "displayName": "TerpPilot Bar",
+    "description": "Unofficial. Shows what TerpPilot is doing and controls it from the bar.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

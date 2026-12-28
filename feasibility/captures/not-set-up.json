@@ -1,0 +1,47 @@
+{
+ "ok": true,
+ "version": "0.1.0",
+ "pid": 1465581,
+ "state": {
+  "phase": "asleep",
+  "question": "",
+  "asked": 1798355605.786297,
+  "source": "you",
+  "open": false,
+  "muted": false,
+  "quiet": false,
+  "speaking": false,
+  "dictating": false,
+  "failed": false,
+  "busy": false,
+  "mood": "off",
+  "since": 1798355609.824829,
+  "shortcut": "",
+  "shortcut_note": "",
+  "voice": true,
+  "voice_note": "",
+  "ready": false,
+  "locked": false
+ },
+ "parts": {
+  "desktop": "fake",
+  "hands": "none",
+  "brain": "",
+  "voice": "ready",
+  "key": "none",
+  "window": "no"
+ },
+ "took": {
+  "keys": 0.005,
+  "services": 0.006,
+  "desktop": 0.006,
+  "pilot": 0.006,
+  "voice": 0.006
+ },
+ "problems": [
+  {
+   "part": "keys",
+   "why": "It is not there."
+  }
+ ]
+}

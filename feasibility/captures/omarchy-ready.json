@@ -1,0 +1,42 @@
+{
+ "ok": true,
+ "version": "0.1.0",
+ "pid": 2329210,
+ "state": {
+  "phase": "asleep",
+  "question": "",
+  "asked": 1798356124.1481452,
+  "source": "you",
+  "open": false,
+  "muted": false,
+  "quiet": false,
+  "speaking": false,
+  "dictating": false,
+  "failed": false,
+  "busy": false,
+  "mood": "off",
+  "since": 1798356124.1481452,
+  "shortcut": "Ctrl+Alt+L",
+  "shortcut_note": "",
+  "voice": true,
+  "voice_note": "",
+  "ready": true,
+  "locked": false
+ },
+ "parts": {
+  "desktop": "hyprland",
+  "hands": "wlr",
+  "brain": "claude",
+  "voice": "ready",
+  "key": "HyprKeys",
+  "window": "yes"
+ },
+ "took": {
+  "services": 0.178,
+  "desktop": 0.191,
+  "keys": 0.309,
+  "pilot": 0.31,
+  "voice": 0.466
+ },
+ "problems": []
+}

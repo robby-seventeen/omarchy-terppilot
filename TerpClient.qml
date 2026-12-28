@@ -1,0 +1,326 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "Protocol.js" as Protocol
+
+// One persistent connection to TerpPilot. Requests go out one at a time, and
+// every click is checked against a fresh status before it is sent.
+Item {
+  id: root
+  visible: false
+
+  property string socketPath: ""
+  property var launcherPaths: []
+  property bool paused: false
+  // Somebody is looking at the popup, so keep up with every change.
+  property bool watching: false
+
+  readonly property var view: Protocol.view(link, status, launcher !== "", starting || warming)
+  readonly property bool connected: link === "up" && status !== null
+  readonly property string launcher: firstLauncher.found ? firstLauncher.path : secondLauncher.found ? secondLauncher.path : ""
+  // TerpPilot is there, and says that it is still starting.
+  readonly property bool warming: refusals > 0 && link !== "bad"
+
+  property string link: "down"
+  property var status: null
+  property bool starting: false
+  // "", "refused", "late" or "startFailed"
+  property string notice: ""
+
+  property string kept: ""
+  property string waiting: ""
+  property var intents: []
+  property int failures: 0
+  property int refusals: 0
+  property double activeUntil: 0
+  property bool hungUp: false
+  property bool complete: false
+
+  // A question is open, so the click was not sent.
+  signal questionOpen()
+
+  function act(command, want, declines) {
+    if (!connected || intents.length >= 4) return
+    notice = ""
+    intents = intents.concat([{ command: command, want: want, declines: declines === true, at: Date.now() }])
+    activeUntil = Date.now() + 10000
+    poll()
+  }
+
+  function start() {
+    if (launcher === "" || connected || starting || warming) return
+    notice = ""
+    starting = true
+    failures = 0
+    startTimer.restart()
+    // An argument list, so no shell reads it. The shell's own allocator setting is not for other programs.
+    Quickshell.execDetached({ command: [launcher, "--quiet"], environment: { MALLOC_CONF: null } })
+    schedule()
+  }
+
+  // Look again now rather than at the next turn.
+  function refresh() {
+    if (paused || !complete) return
+    if (socket.connected) poll()
+    else attempt()
+  }
+
+  function attempt() {
+    if (paused || socket.connected) return
+    firstLauncher.reload()
+    secondLauncher.reload()
+    // Quickshell logs a warning for each failed connection, so look for the socket first.
+    if (socketPath !== "") socketProbe.reload()
+    else down()
+  }
+
+  function poll() {
+    if (waiting === "" && socket.connected) send("status")
+  }
+
+  function send(command) {
+    var line = Protocol.request(command)
+    if (line === "") return
+    waiting = command
+    replyTimer.restart()
+    socket.write(line)
+    socket.flush()
+  }
+
+  function schedule(delay) {
+    if (paused) {
+      tick.stop()
+      return
+    }
+    var active = watching || Protocol.isBusy(status) || Date.now() < activeUntil
+    tick.interval = delay !== undefined ? delay
+      : socket.connected ? Protocol.pollDelay(active)
+      : Protocol.retryDelay(failures, starting || (watching && link !== "bad"))
+    tick.restart()
+  }
+
+  function forget() {
+    kept = ""
+    waiting = ""
+    intents = []
+    status = null
+    replyTimer.stop()
+  }
+
+  // There is no connection.
+  function down() {
+    forget()
+    link = "down"
+    refusals = 0
+    failures++
+    schedule()
+  }
+
+  // It answers wrongly or not at all: hang up and try again later.
+  function fail() {
+    forget()
+    link = "bad"
+    failures++
+    hungUp = socket.connected
+    socket.connected = false
+    schedule()
+  }
+
+  // TerpPilot answered, but is not ready yet. False once that has gone on for too long.
+  function warm() {
+    refusals++
+    if (refusals > Protocol.WARM_TRIES) return false
+    status = null
+    intents = []
+    link = "down"
+    starting = false
+    startTimer.stop()
+    schedule(1000)
+    return true
+  }
+
+  function receive(chunk) {
+    var got = Protocol.feed(kept, chunk)
+    kept = got.rest
+    if (got.overflow) {
+      fail()
+      return
+    }
+    for (let i = 0; i < got.lines.length; i++) {
+      // Nothing was asked, so nothing should come.
+      if (waiting === "") {
+        fail()
+        return
+      }
+      if (!answer(got.lines[i])) return
+    }
+  }
+
+  function answer(line) {
+    var asked = waiting
+    waiting = ""
+    replyTimer.stop()
+    if (asked !== "status") {
+      const ok = Protocol.readAck(line)
+      if (ok === null) {
+        fail()
+        return false
+      }
+      if (!ok) notice = "refused"
+      // TerpPilot answers before it has done it.
+      schedule(200)
+      return true
+    }
+    var next = Protocol.readStatus(line)
+    if (!next) {
+      // A plain no to a status is what TerpPilot says while it is still starting.
+      if (Protocol.readAck(line) === false && warm()) return true
+      fail()
+      return false
+    }
+    status = next
+    link = "up"
+    failures = 0
+    refusals = 0
+    starting = false
+    startTimer.stop()
+    if (notice === "startFailed") notice = ""
+    if (Protocol.isBusy(next)) activeUntil = Date.now() + 10000
+    if (intents.length > 0) {
+      const intent = intents[0]
+      intents = intents.slice(1)
+      const what = Protocol.decide(intent, next, Date.now())
+      if (what === "send") {
+        send(intent.command)
+        return true
+      }
+      if (what === "refuse") notice = "refused"
+      if (what === "late") notice = "late"
+      if (what === "ask") questionOpen()
+    }
+    schedule(intents.length > 0 ? 0 : undefined)
+    return true
+  }
+
+  onPausedChanged: {
+    if (paused) {
+      tick.stop()
+      // A click is for now, not for when the bar is back.
+      intents = []
+    } else {
+      refresh()
+    }
+  }
+  onWatchingChanged: {
+    if (watching) refresh()
+    else notice = ""
+  }
+  // A notice is about the click before it, so it does not wait for a later look.
+  onNoticeChanged: {
+    if (notice !== "") noticeTimer.restart()
+    else noticeTimer.stop()
+  }
+  onSocketPathChanged: if (complete) {
+    socket.connected = false
+    failures = 0
+    schedule(0)
+  }
+  Component.onCompleted: {
+    complete = true
+    schedule(0)
+  }
+
+  Timer {
+    id: tick
+    onTriggered: {
+      root.refresh()
+      // refresh() may find a request still under way; its answer sets the next turn.
+    }
+  }
+
+  // TerpPilot itself may hold an answer back for 10 seconds while it starts.
+  Timer {
+    id: replyTimer
+    interval: 12000
+    onTriggered: root.fail()
+  }
+
+  Timer {
+    id: startTimer
+    interval: 20000
+    onTriggered: {
+      root.starting = false
+      root.notice = "startFailed"
+    }
+  }
+
+  Timer {
+    id: noticeTimer
+    interval: 10000
+    onTriggered: root.notice = ""
+  }
+
+  component Launcher: FileView {
+    property bool found: false
+    printErrors: false
+    onLoaded: found = true
+    onLoadFailed: found = false
+  }
+
+  Launcher {
+    id: firstLauncher
+    path: root.launcherPaths[0] || ""
+  }
+
+  Launcher {
+    id: secondLauncher
+    path: root.launcherPaths[1] || ""
+  }
+
+  FileView {
+    id: socketProbe
+    path: root.socketPath
+    printErrors: false
+    onLoaded: root.down()
+    onLoadFailed: function(error) {
+      if (root.paused || socket.connected) return
+      // A socket exists but is no regular file.
+      if (error !== FileViewError.NotAFile) {
+        root.down()
+        return
+      }
+      socket.path = root.socketPath
+      socket.connected = true
+    }
+  }
+
+  Socket {
+    id: socket
+    // Chunks as they come: a parser that waits for a newline has no limit.
+    parser: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) { if (root.link !== "bad" || root.waiting !== "") root.receive(chunk) }
+    }
+    onConnectionStateChanged: {
+      root.kept = ""
+      root.waiting = ""
+      if (connected) {
+        root.hungUp = false
+        root.poll()
+        return
+      }
+      // fail() hung up itself, and has said when to look again.
+      if (root.hungUp) {
+        root.hungUp = false
+        return
+      }
+      // TerpPilot went away. The waits start over only if it had been answering well.
+      if (root.link === "up") root.failures = 0
+      root.down()
+    }
+    // While connected, the disconnect that follows is what counts.
+    onError: if (!connected) root.down()
+  }
+}

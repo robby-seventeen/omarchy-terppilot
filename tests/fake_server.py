@@ -9,13 +9,17 @@ STATES = {
     "working": dict(phase="working"), "needsAnswer": dict(phase="holding", open=True), "trouble": dict(failed=True),
     "setup": dict(ready=False), "opening": dict(phase="opening", open=True), "needsAnswerMuted": dict(phase="holding", open=True, muted=True),
 }
-MODES = ("ok", "malformed", "notjson", "badphase", "badtype", "oversized", "endless", "flood", "slow", "silent", "drop", "chunked", "refuse", "markup", "starting", "closing")
+MODES = ("ok", "malformed", "notjson", "badphase", "badtype", "oversized", "endless", "flood", "twoline", "slow", "silent", "drop", "chunked", "refuse", "markup", "starting", "closing")
 STARTING = b'{"ok": false, "error": "TerpPilot is still starting."}\n'            # what TerpPilot says when asked too early
 
 
 class FakeTerp:
-    def __init__(self, path, state="ready"):
+    def __init__(self, path, state="ready", subscribe=False, subscribe_closes=False):
         self.path, self.mode, self.got, self.accepted, self.conns = path, "ok", [], 0, set()
+        self.subscribe = subscribe      # whether the socket knows the read-only subscribe stream
+        self.subscribe_closes = subscribe_closes    # a refused subscribe ends the connection
+        self.streams = set()
+        self.bad_event = False
         self.hold = 0.0                 # seconds a "slow" or "starting" answer is kept back
         self.not_yet = None             # how many "starting" answers come before it is "ok" again. None: no end
         self.accept_times = []
@@ -24,6 +28,34 @@ class FakeTerp:
 
     def put(self, state):
         self.state = dict(phase="asleep", open=False, muted=False, failed=False, ready=True, question="", **{}) | STATES[state]
+        self._publish()
+
+    def _publish(self):
+        if self.bad_event:
+            line = b'{"event":"state","state":{"phase":"<img src=x>"}}\n'
+        else:
+            line = json.dumps(dict(event="state", state=self.state)).encode() + b"\n"
+        for c in list(self.streams):
+            try:
+                c.sendall(line)
+            except OSError:
+                self.streams.discard(c)
+
+    def _stream(self, c):
+        self.streams.add(c)
+        try:
+            c.sendall(json.dumps(self._status()).encode() + b"\n")
+            c.settimeout(0.1)
+            while self.server is not None:
+                try:
+                    if not c.recv(4096):
+                        return
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+        finally:
+            self.streams.discard(c)
 
     def start(self):
         if os.path.lexists(self.path):
@@ -71,6 +103,22 @@ class FakeTerp:
             for line in c.makefile("rb"):
                 m = json.loads(line)
                 self.got.append((time.monotonic(), m))
+                if m["cmd"] == "subscribe":
+                    if not self.subscribe:
+                        if self.mode == "starting":
+                            time.sleep(self.hold)
+                            if self.not_yet is not None:
+                                self.not_yet -= 1
+                                if self.not_yet <= 0:
+                                    self.mode, self.not_yet = "ok", None
+                            c.sendall(STARTING)
+                        else:
+                            c.sendall(b'{"ok": false, "error": "That is no command I know."}\n')
+                        if self.subscribe_closes:
+                            return
+                        continue
+                    self._stream(c)
+                    return
                 self._answer(c, m["cmd"])
         except OSError:
             pass
@@ -109,6 +157,8 @@ class FakeTerp:
                 c.sendall(b"x" * 65536)
         elif mode == "flood":
             c.sendall(good * 200)
+        elif mode == "twoline":
+            c.sendall(good + b'{"ok": true}\n')
         elif mode == "slow":
             time.sleep(self.hold or 2.5)
             c.sendall(good)

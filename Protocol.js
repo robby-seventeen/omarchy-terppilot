@@ -2,12 +2,13 @@
 // so QML and Node (tests/) load the same file. Socket data is untrusted here.
 
 var MAX_LINE = 65536
-var MAX_LINES = 16
+var MAX_LINES = 64
 var PHASES = ["asleep", "opening", "listening", "working", "holding"]
 
 // The only messages the plugin can send. A command not listed has no line.
 var REQUESTS = {
   status: '{"cmd":"status"}\n',
+  subscribe: '{"cmd":"subscribe"}\n',
   talk: '{"cmd":"talk"}\n',
   stop: '{"cmd":"stop"}\n',
   mute: '{"cmd":"mute"}\n',
@@ -48,12 +49,10 @@ function parse(line) {
   }
 }
 
-// A status reply reduced to checked values, or null. No text from the socket
+// One state object reduced to checked values, or null. No text from the socket
 // gets past this point: `phase` is one of PHASES and the rest are booleans.
-function readStatus(line) {
-  var reply = parse(line)
-  if (!reply || reply.ok !== true || !isObject(reply.state)) return null
-  var state = reply.state
+function readState(state) {
+  if (!isObject(state)) return null
   var at = PHASES.indexOf(state.phase)
   if (at < 0) return null
   var flags = ["open", "muted", "failed", "ready"]
@@ -63,9 +62,32 @@ function readStatus(line) {
     open: state.open,
     muted: state.muted,
     failed: state.failed,
-    ready: state.ready,
-    window: isObject(reply.parts) && reply.parts.window === "yes"
+    ready: state.ready
   }
+}
+
+// A status reply, or the first line of a subscribe stream, reduced to checked
+// values, or null.
+function readStatus(line) {
+  var reply = parse(line)
+  if (!reply || reply.ok !== true || !isObject(reply.state)) return null
+  var status = readState(reply.state)
+  if (!status) return null
+  status.window = isObject(reply.parts) && reply.parts.window === "yes"
+  return status
+}
+
+// A subscribe stream's state event: the state replaces the last one, and
+// `window` is kept when `parts` is absent. Null when the line is not valid.
+function readEvent(line, prev) {
+  var reply = parse(line)
+  if (!reply || reply.event !== "state") return null
+  var status = readState(reply.state)
+  if (!status) return null
+  status.window = Object.prototype.hasOwnProperty.call(reply, "parts")
+    ? isObject(reply.parts) && reply.parts.window === "yes"
+    : !!(prev && prev.window)
+  return status
 }
 
 // true or false as TerpPilot answered a command, null when that was no answer.
@@ -135,7 +157,7 @@ function retryDelay(failures, eager) {
 if (typeof module !== "undefined") {
   module.exports = {
     MAX_LINE: MAX_LINE, MAX_LINES: MAX_LINES, PHASES: PHASES, REQUESTS: REQUESTS, CLICK_MS: CLICK_MS, WARM_TRIES: WARM_TRIES,
-    request: request, feed: feed, readStatus: readStatus, readAck: readAck, view: view,
+    request: request, feed: feed, readStatus: readStatus, readEvent: readEvent, readAck: readAck, view: view,
     decide: decide, isBusy: isBusy, pollDelay: pollDelay, retryDelay: retryDelay
   }
 }

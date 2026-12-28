@@ -34,3 +34,7 @@
 | 2026-12-27 | When the connection drops, the bar says not running at once, also after Trouble | It waited for the 12 second answer timeout first |
 | 2026-12-27 | The install link still hands the shell's `MALLOC_CONF` on to the browser | Removing it needs a second process launch, which the brief rules out. Only programs built on jemalloc read it |
 | 2026-12-27 | Scripts under `tests/` check a folder name before `rm -rf`, a pid before `kill -9`, and their backups before they change the installed copy | They run against a real machine. Found in the code review |
+| 2026-12-28 | Use the read-only `subscribe` stream when TerpPilot accepts it, and keep polling when it does not | Pushed state changes remove the polling delay. Versions before `cb20eeca` answer a plain no and stay open for status |
+| 2026-12-28 | Commands take a second connection while subscribed | The stream is read-only. A click still reads a fresh status first, then sends on that connection as before |
+| 2026-12-28 | Check stream events like status replies, and keep `window` when `parts` is absent | Socket data is untrusted. A state event replaces only what it names |
+| 2026-12-28 | Version 0.2.0 | The plugin now uses the newer socket stream when TerpPilot offers it |

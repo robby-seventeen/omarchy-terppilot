@@ -28,9 +28,17 @@ Item {
   property bool starting: false
   // "", "refused", "late" or "startFailed"
   property string notice: ""
+  // TerpPilot accepted the subscribe stream on the current connection.
+  property bool live: false
+  // This TerpPilot answered subscribe with a no. Poll status until it restarts.
+  property bool subscribeDenied: false
 
   property string kept: ""
   property string waiting: ""
+  property string cmdKept: ""
+  property string cmdWaiting: ""
+  property int liveSeq: 0
+  property int cmdSeq: 0
   property var intents: []
   property int failures: 0
   property int refusals: 0
@@ -46,7 +54,8 @@ Item {
     notice = ""
     intents = intents.concat([{ command: command, want: want, declines: declines === true, at: Date.now() }])
     activeUntil = Date.now() + 10000
-    poll()
+    if (live) cmdTurn()
+    else poll()
   }
 
   function start() {
@@ -63,7 +72,8 @@ Item {
   // Look again now rather than at the next turn.
   function refresh() {
     if (paused || !complete) return
-    if (socket.connected) poll()
+    if (live) cmdTurn()
+    else if (socket.connected) poll()
     else attempt()
   }
 
@@ -80,6 +90,13 @@ Item {
     if (waiting === "" && socket.connected) send("status")
   }
 
+  // Ask for the live stream first. A TerpPilot before it knows subscribe
+  // answers a plain no, and the same connection goes on carrying status polls.
+  function subscribe() {
+    if (!socket.connected || live || waiting !== "") return
+    send("subscribe")
+  }
+
   function send(command) {
     var line = Protocol.request(command)
     if (line === "") return
@@ -89,8 +106,132 @@ Item {
     socket.flush()
   }
 
+  // While subscribed, commands take a second connection because the stream is read-only.
+  function sendCmd(command) {
+    var line = Protocol.request(command)
+    if (line === "") return
+    cmdWaiting = command
+    cmdTimer.restart()
+    cmdSocket.write(line)
+    cmdSocket.flush()
+  }
+
+  function cmdTurn() {
+    if (!live || cmdWaiting !== "" || intents.length === 0) return
+    if (cmdSocket.connected) {
+      cmdSeq = liveSeq
+      sendCmd("status")
+    } else {
+      cmdSocket.path = socketPath
+      cmdSocket.connected = true
+    }
+  }
+
+  function cmdReceive(chunk) {
+    var got = Protocol.feed(cmdKept, chunk)
+    cmdKept = got.rest
+    if (got.overflow) {
+      cmdFail()
+      return
+    }
+    for (var i = 0; i < got.lines.length; i++) {
+      if (cmdWaiting === "") {
+        cmdFail()
+        return
+      }
+      if (!cmdAnswer(got.lines[i])) return
+    }
+  }
+
+  function cmdAnswer(line) {
+    var asked = cmdWaiting
+    cmdWaiting = ""
+    cmdTimer.stop()
+    if (asked === "status") {
+      var next = Protocol.readStatus(line)
+      if (!next) {
+        cmdFail()
+        return false
+      }
+      // The stream owns what is shown. A reply may predate an event that arrived
+      // after the request, so only paint it when nothing newer came meanwhile.
+      if (liveSeq === cmdSeq) applyStatus(next)
+      if (intents.length > 0) {
+        const intent = intents[0]
+        intents = intents.slice(1)
+        const what = Protocol.decide(intent, next, Date.now())
+        if (what === "send") {
+          sendCmd(intent.command)
+          return true
+        }
+        if (what === "refuse") notice = "refused"
+        if (what === "late") notice = "late"
+        if (what === "ask") questionOpen()
+      }
+      cmdTurn()
+      return true
+    }
+    const ok = Protocol.readAck(line)
+    if (ok === null) {
+      cmdFail()
+      return false
+    }
+    if (!ok) notice = "refused"
+    cmdTurn()
+    return true
+  }
+
+  function cmdFail() {
+    cmdKept = ""
+    cmdWaiting = ""
+    cmdTimer.stop()
+    if (live) {
+      fail()
+      return
+    }
+    intents = []
+    if (cmdSocket.connected) cmdSocket.connected = false
+  }
+
+  function onCmdConnection(on) {
+    if (!on) {
+      var had = live && (cmdWaiting !== "" || intents.length > 0)
+      cmdKept = ""
+      cmdWaiting = ""
+      cmdTimer.stop()
+      if (had) {
+        fail()
+        return
+      }
+      intents = []
+      return
+    }
+    cmdKept = ""
+    cmdWaiting = ""
+    cmdTurn()
+  }
+
+  function leaveLive() {
+    live = false
+    cmdKept = ""
+    cmdWaiting = ""
+    cmdTimer.stop()
+    if (cmdSocket.connected) cmdSocket.connected = false
+  }
+
+  function applyStatus(next) {
+    status = next
+    link = "up"
+    failures = 0
+    refusals = 0
+    starting = false
+    startTimer.stop()
+    if (notice === "startFailed") notice = ""
+    if (Protocol.isBusy(next)) activeUntil = Date.now() + 10000
+  }
+
   function schedule(delay) {
-    if (paused) {
+    if (paused || live) {
       tick.stop()
       return
     }
@@ -111,16 +252,20 @@ Item {
 
   // There is no connection.
   function down() {
+    var wasUp = link === "up"
     forget()
+    leaveLive()
     link = "down"
     refusals = 0
     failures++
+    if (wasUp) subscribeDenied = false
     schedule()
   }
 
   // It answers wrongly or not at all: hang up and try again later.
   function fail() {
     forget()
+    leaveLive()
     link = "bad"
     failures++
     hungUp = socket.connected
@@ -149,19 +294,52 @@ Item {
       return
     }
     for (let i = 0; i < got.lines.length; i++) {
-      // Nothing was asked, so nothing should come.
       if (waiting === "") {
-        fail()
-        return
-      }
-      if (!answer(got.lines[i])) return
+        // While subscribed, state changes arrive without a request.
+        if (!live) {
+          fail()
+          return
+        }
+        if (!liveEvent(got.lines[i])) return
+      } else if (!answer(got.lines[i])) return
     }
+  }
+
+  function liveEvent(line) {
+    var next = Protocol.readEvent(line, status)
+    if (!next) {
+      fail()
+      return false
+    }
+    liveSeq++
+    applyStatus(next)
+    return true
   }
 
   function answer(line) {
     var asked = waiting
     waiting = ""
     replyTimer.stop()
+    if (asked === "subscribe") {
+      var snapshot = Protocol.readStatus(line)
+      if (snapshot) {
+        live = true
+        applyStatus(snapshot)
+        cmdTurn()
+        return true
+      }
+      // A TerpPilot before the subscribe stream says no and keeps the connection.
+      // A server that refuses while starting closes the connection and is polled
+      // from the next one on, until it restarts.
+      if (Protocol.readAck(line) === false) {
+        subscribeDenied = true
+        if (starting) startTimer.restart()
+        poll()
+        return true
+      }
+      fail()
+      return false
+    }
     if (asked !== "status") {
       const ok = Protocol.readAck(line)
       if (ok === null) {
@@ -180,14 +358,7 @@ Item {
       fail()
       return false
     }
-    status = next
-    link = "up"
-    failures = 0
-    refusals = 0
-    starting = false
-    startTimer.stop()
-    if (notice === "startFailed") notice = ""
-    if (Protocol.isBusy(next)) activeUntil = Date.now() + 10000
+    applyStatus(next)
     if (intents.length > 0) {
       const intent = intents[0]
       intents = intents.slice(1)
@@ -223,6 +394,8 @@ Item {
     else noticeTimer.stop()
   }
   onSocketPathChanged: if (complete) {
+    leaveLive()
+    subscribeDenied = false
     socket.connected = false
     failures = 0
     schedule(0)
@@ -260,6 +433,12 @@ Item {
     id: noticeTimer
     interval: 10000
     onTriggered: root.notice = ""
+  }
+
+  Timer {
+    id: cmdTimer
+    interval: 12000
+    onTriggered: root.cmdFail()
   }
 
   component Launcher: FileView {
@@ -308,7 +487,8 @@ Item {
       root.waiting = ""
       if (connected) {
         root.hungUp = false
-        root.poll()
+        if (root.subscribeDenied) root.poll()
+        else root.subscribe()
         return
       }
       // fail() hung up itself, and has said when to look again.
@@ -322,5 +502,15 @@ Item {
     }
     // While connected, the disconnect that follows is what counts.
     onError: if (!connected) root.down()
+  }
+
+  Socket {
+    id: cmdSocket
+    parser: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) { if (root.live) root.cmdReceive(chunk) }
+    }
+    onConnectionStateChanged: root.onCmdConnection(connected)
+    onError: if (!connected) root.onCmdConnection(false)
   }
 }

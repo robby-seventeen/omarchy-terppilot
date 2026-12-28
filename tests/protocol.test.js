@@ -30,7 +30,7 @@ test("the live Omarchy session maps in order", () => {
 })
 
 test("only allowed commands can be sent", () => {
-  assert.deepEqual(Object.keys(P.REQUESTS).sort(), ["mute", "show", "status", "stop", "talk", "type"])
+  assert.deepEqual(Object.keys(P.REQUESTS).sort(), ["mute", "show", "status", "stop", "subscribe", "talk", "type"])
   for (const bad of ["yes", "no", "do", "act", "look", "check", "question", "say", "undo", "quit", "toString", "__proto__", "", undefined])
     assert.equal(P.request(bad), "", String(bad))
   for (const [name, line] of Object.entries(P.REQUESTS)) {
@@ -41,7 +41,7 @@ test("only allowed commands can be sent", () => {
 
 test("no QML file writes to the socket around the list", () => {
   const qml = fs.readdirSync(root).filter(f => f.endsWith(".qml")).map(f => fs.readFileSync(path.join(root, f), "utf8")).join("\n")
-  assert.equal(qml.match(/\.write\(/g).length, 1)
+  assert.equal(qml.match(/\.write\(/g).length, 2)
   assert.equal(qml.match(/execDetached\(/g).length, 1)
   assert.doesNotMatch(qml, /\bProcess\s*\{|XMLHttpRequest|bar\.run\(|"cmd"/)
 })
@@ -71,6 +71,23 @@ test("malformed status is refused", () => {
 test("window needs an exact yes", () => {
   for (const parts of [undefined, null, [], {}, { window: "no" }, { window: true }])
     assert.equal(P.readStatus(reply({}, { parts })).window, false)
+})
+
+test("subscribe events replace the state and keep window when parts is absent", () => {
+  const prev = P.readStatus(reply({}))
+  const state = { phase: "listening", open: true, muted: false, failed: false, ready: true, question: "", shortcut: "<img src=x>" }
+  const ev = extra => JSON.stringify({ event: "state", state, ...extra })
+  assert.deepEqual(P.readEvent(ev({}), prev), { phase: "listening", open: true, muted: false, failed: false, ready: true, window: true })
+  assert.equal(P.readEvent(ev({ parts: { window: "no" } }), prev).window, false)
+  assert.equal(P.readEvent(ev({ parts: {} }), prev).window, false)
+  assert.equal(P.readEvent(ev({ parts: [] }), prev).window, false)
+  assert.equal(P.readEvent(ev({}), P.readStatus(reply({}, { parts: { window: "no" } }))).window, false)
+  const bad = ["", "nope", "[]", "null", "{}", '{"event":"state"}', '{"event":"state","state":null}', '{"event":"other","state":{}}',
+    JSON.stringify({ event: "state", state: { ...state, phase: "dancing" } }), JSON.stringify({ event: "state", state: { ...state, phase: "<img src=x>" } }),
+    JSON.stringify({ event: "state", state: { ...state, muted: "yes" } }), JSON.stringify({ event: "state", state: { ...state, open: 1 } }),
+    JSON.stringify({ event: "state", state: { ...state, failed: null } }), JSON.stringify({ event: "state", state: { ...state, ready: undefined } }),
+    JSON.stringify({ event: "state", state: { ...state, pad: "x".repeat(P.MAX_LINE) } })]
+  for (const line of bad) assert.equal(P.readEvent(line, prev), null, line.slice(0, 60))
 })
 
 test("acknowledgements", () => {

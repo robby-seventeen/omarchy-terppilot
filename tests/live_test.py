@@ -14,7 +14,7 @@ from fake_server import FakeTerp  # noqa: E402
 
 SHOTS = HERE.parent / "shots"
 SHELL = Path(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")) / "shell"
-ALLOWED = {"status", "talk", "stop", "mute", "type", "show"}
+ALLOWED = {"status", "subscribe", "talk", "stop", "mute", "type", "show"}
 # Exactly what Quickshell and Omarchy say when drawn offscreen, away from Hyprland.
 EXPECTED_WARNINGS = (
     "quickshell.io.socket: Socket error", "--- WARNING ---", 'WAYLAND_DISPLAY is present but QT_QPA_PLATFORM is "offscreen"',
@@ -26,11 +26,11 @@ EXPECTED_WARNINGS = (
 class Widget:
     WAIT = 20                                               # seconds for the shell to come up
 
-    def __init__(self, state="ready", up=True, installed=True, sock="", launcher=""):
+    def __init__(self, state="ready", up=True, installed=True, sock="", launcher="", subscribe=False, subscribe_closes=False):
         self.dir = Path(tempfile.mkdtemp(prefix="terp-live-"))
         self.proc = self.terp = None
         try:
-            self._begin(state, up, installed, sock, launcher)
+            self._begin(state, up, installed, sock, launcher, subscribe, subscribe_closes)
         except BaseException:                               # the shell never came: leave no process and no folder behind
             if self.proc:
                 self.proc.kill()
@@ -40,7 +40,7 @@ class Widget:
             shutil.rmtree(self.dir, ignore_errors=True)
             raise
 
-    def _begin(self, state, up, installed, sock, launcher):
+    def _begin(self, state, up, installed, sock, launcher, subscribe, subscribe_closes):
         (self.dir / "config").mkdir()
         for item in SHELL.iterdir():
             if item.name != "shell.qml":
@@ -50,7 +50,7 @@ class Widget:
         if installed:
             self.launcher.write_text(f'#!/bin/sh\nprintf "%s\\n" "$#" "$@" "MALLOC_CONF=${{MALLOC_CONF-unset}}" >{self.dir}/started\n')
             self.launcher.chmod(0o755)
-        self.terp = FakeTerp(str(self.dir / "terp.sock"), state)
+        self.terp = FakeTerp(str(self.dir / "terp.sock"), state, subscribe=subscribe, subscribe_closes=subscribe_closes)
         if up:
             self.terp.start()
         self.seen, self.lines, self.shots = [], threading.Condition(), set()
@@ -117,7 +117,7 @@ class Widget:
         return [m["cmd"] for t, m in list(self.terp.got) if t >= since]
 
     def commands(self):
-        return [c for c in self.sent() if c != "status"]
+        return [c for c in self.sent() if c not in ("status", "subscribe")]
 
     def end(self):
         try:
@@ -157,7 +157,7 @@ def restart(w):
 
 def bad_answers(w):
     w.until(key="ready")
-    for mode in ("malformed", "notjson", "badphase", "badtype", "oversized", "endless", "flood"):
+    for mode in ("malformed", "notjson", "badphase", "badtype", "oversized", "endless", "flood", "twoline"):
         w.terp.mode = mode
         w.tell(popup=False)
         w.tell(popup=True)
@@ -288,7 +288,7 @@ def slow_start(w):
     assert took > 20.5, f"too short to show anything: {took:.1f} s"
     assert not [s for s in after if s["key"] == "trouble" or s["notice"]], after
     assert all(s["reason"] == "starting" for s in after[:-1]), after
-    assert w.terp.accepted == 1 and w.sent().count("status") >= 7, (w.terp.accepted, w.sent())
+    assert w.terp.accepted == 1 and len(w.sent()) >= 7, (w.terp.accepted, w.sent())
 
 
 def never_ready(w):
@@ -495,6 +495,103 @@ def pictures_absent(w):
     w.shoot("notInstalled")
 
 
+def live_states(w):
+    """A subscribe stream pushes state changes: no status polling, one read-only connection."""
+    w.until(key="ready")
+    w.tell(popup=True)
+    at = time.monotonic()
+    w.terp.put("listening")
+    w.until(key="listening", seconds=1)
+    w.terp.put("working")
+    w.until(key="working", seconds=1)
+    w.terp.put("needsAnswer")
+    w.until(key="needsAnswer", seconds=1)
+    assert w.sent(at) == [], w.sent(at)
+    assert w.terp.accepted == 1, w.terp.accepted
+
+
+def live_clicks(w):
+    """Clicks still check a fresh status first, on a second connection."""
+    w.until(key="ready")
+    w.tell(press="middle")
+    w.until(key="listening", seconds=2)
+    assert w.commands() == ["talk"], w.commands()
+    w.tell(press="middle")
+    w.until(key="ready", seconds=2)
+    assert w.commands() == ["talk", "talk"], w.commands()
+    assert w.terp.accepted == 2, w.terp.accepted
+
+
+def live_restart(w):
+    """When the stream closes, the next subscribe starts from a new snapshot."""
+    w.until(key="ready")
+    w.terp.cut()
+    w.until(key="notRunning", seconds=2)
+    w.terp.put("listening")
+    w.until(key="listening", seconds=3)
+    w.terp.put("ready")
+    w.until(key="ready", seconds=2)
+
+
+def live_bad_event(w):
+    """A malformed event is trouble, and the next subscribe recovers."""
+    w.until(key="ready")
+    w.terp.bad_event = True
+    w.terp.put("working")
+    w.until(key="trouble", reason="noAnswer", seconds=3)
+    w.terp.bad_event = False
+    w.terp.put("ready")
+    w.until(key="ready", seconds=4)
+
+
+def live_fresh_status(w):
+    """A click decides with its fresh status reply, even when an event arrives after the request."""
+    w.until(key="needsAnswer")
+    w.terp.mode, w.terp.hold = "slow", 1.0
+    w.tell(act="talk", want=True)
+    w.arrives()
+    w.terp.put("listening")
+    w.until(popup=True, seconds=3)
+    assert w.commands() == [], w.commands()
+
+
+def live_cmd_bad(w):
+    """A bad answer on the command connection is trouble, and the stream comes back."""
+    w.until(key="ready")
+    w.terp.mode = "malformed"
+    w.tell(press="middle")
+    w.until(key="trouble", reason="noAnswer", seconds=3)
+    w.terp.mode = "ok"
+    w.until(key="ready", seconds=4)
+
+
+def live_refused_fallback(w):
+    """A server that refuses subscribe and closes is polled on the next connection."""
+    w.until(key="ready", seconds=6)
+    assert "subscribe" in w.sent() and "status" in w.sent(), w.sent()
+    w.tell(popup=True)
+    w.terp.put("listening")
+    w.until(key="listening", seconds=3)
+
+
+def live_slow_start(w):
+    """A long start that refuses subscribe and closes does not say the start failed."""
+    w.until(key="notRunning", reason="notRunning")
+    w.terp.mode, w.terp.hold, w.terp.not_yet = "starting", 10.0, 2
+    w.tell(popup=True)
+    w.until(popup=True, seconds=2)
+    clicked = time.monotonic()
+    w.tell(start=True)
+    w.until(reason="starting", seconds=2)
+    w.terp.start()
+    w.until(key="ready", seconds=30)
+    took = time.monotonic() - clicked
+    after = [s for t, s in w.seen if t >= clicked]
+    assert took > 20.5, f"too short to show anything: {took:.1f} s"
+    assert not [s for s in after if s["key"] == "trouble" or s["notice"]], after
+    assert all(s["reason"] == "starting" for s in after[:-1]), after
+
+
 # name: (arguments, how many socket warnings are fine)
 TESTS = {
     pictures_running: ({}, 0), pictures_absent: (dict(up=False), 0), states: ({}, 0), restart: ({}, 9), bad_answers: ({}, 20), slow_and_chunked: ({}, 0), silent: ({}, 2), dropped: ({}, 9), clicks: ({}, 0),
@@ -502,6 +599,12 @@ TESTS = {
     start_button: (dict(up=False), 0), start_fails: (dict(up=False), 0), not_installed: (dict(up=False, installed=False), 0), quiet_when_absent: (dict(up=False), 0),
     no_hearing_at_a_question: (dict(state="needsAnswerMuted"), 0), slow_start: (dict(up=False), 0), never_ready: (dict(up=False), 0), late_clicks: ({}, 0),
     a_hidden_bar_drops_clicks: ({}, 0), hung_then_killed: ({}, 5), waits_grow: ({}, 6),
+    live_states: (dict(subscribe=True), 0), live_clicks: (dict(subscribe=True), 0),
+    live_restart: (dict(subscribe=True), 9), live_bad_event: (dict(subscribe=True), 9),
+    live_fresh_status: (dict(state="needsAnswer", subscribe=True), 0),
+    live_cmd_bad: (dict(subscribe=True), 9),
+    live_refused_fallback: (dict(subscribe=False, subscribe_closes=True), 9),
+    live_slow_start: (dict(up=False, subscribe=False, subscribe_closes=True), 9),
 }
 
 

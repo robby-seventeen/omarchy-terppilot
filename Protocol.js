@@ -62,7 +62,8 @@ function readState(state) {
     open: state.open,
     muted: state.muted,
     failed: state.failed,
-    ready: state.ready
+    ready: state.ready,
+    asked: typeof state.asked === "number" && isFinite(state.asked) ? state.asked : null
   }
 }
 
@@ -120,8 +121,13 @@ function decide(intent, status, now) {
   var age = typeof intent.at === "number" ? now - intent.at : NaN
   var fresh = age >= 0 && age <= CLICK_MS
   var asking = status.phase === "holding"
-  // A stop is never too late. A "no" to a question is: another one may have taken its place.
-  if (intent.command === "stop") return asking && !(intent.declines === true && fresh) ? "ask" : "send"
+  if (intent.command === "stop") {
+    if (!asking) return "send"
+    if (intent.declines !== true || !fresh) return "ask"
+    // The click answered one question; another may have taken its place since.
+    if (typeof intent.asked === "number" && typeof status.asked === "number" && intent.asked !== status.asked) return "ask"
+    return "send"
+  }
   if (!fresh) return "late"
   switch (intent.command) {
   case "talk":

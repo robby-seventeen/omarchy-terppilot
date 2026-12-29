@@ -38,3 +38,6 @@
 | 2026-12-28 | Commands take a second connection while subscribed | The stream is read-only. A click still reads a fresh status first, then sends on that connection as before |
 | 2026-12-28 | Check stream events like status replies, and keep `window` when `parts` is absent | Socket data is untrusted. A state event replaces only what it names |
 | 2026-12-28 | Version 0.2.0 | The plugin now uses the newer socket stream when TerpPilot offers it |
+| 2026-12-29 | While subscribed, clicks decide on the pushed state and send at once; poll fallback keeps its status read | The stream is already newer than a separate status request, and the extra read only added a race |
+| 2026-12-29 | Stop and decline carries the question's asked time and is not sent if the question changed | A click must not decline a different question that took the old one's place |
+| 2026-12-29 | Path probes use `/usr/bin/test` instead of `FileView` content loads | `FileView` reads whole files; checking existence needs only stat |

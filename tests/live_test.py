@@ -26,11 +26,11 @@ EXPECTED_WARNINGS = (
 class Widget:
     WAIT = 20                                               # seconds for the shell to come up
 
-    def __init__(self, state="ready", up=True, installed=True, sock="", launcher="", subscribe=False, subscribe_closes=False):
+    def __init__(self, state="ready", up=True, installed=True, sock="", launcher="", subscribe=False, subscribe_closes=False, big=False):
         self.dir = Path(tempfile.mkdtemp(prefix="terp-live-"))
         self.proc = self.terp = None
         try:
-            self._begin(state, up, installed, sock, launcher, subscribe, subscribe_closes)
+            self._begin(state, up, installed, sock, launcher, subscribe, subscribe_closes, big)
         except BaseException:                               # the shell never came: leave no process and no folder behind
             if self.proc:
                 self.proc.kill()
@@ -40,7 +40,7 @@ class Widget:
             shutil.rmtree(self.dir, ignore_errors=True)
             raise
 
-    def _begin(self, state, up, installed, sock, launcher, subscribe, subscribe_closes):
+    def _begin(self, state, up, installed, sock, launcher, subscribe, subscribe_closes, big):
         (self.dir / "config").mkdir()
         for item in SHELL.iterdir():
             if item.name != "shell.qml":
@@ -50,6 +50,13 @@ class Widget:
         if installed:
             self.launcher.write_text(f'#!/bin/sh\nprintf "%s\\n" "$#" "$@" "MALLOC_CONF=${{MALLOC_CONF-unset}}" >{self.dir}/started\n')
             self.launcher.chmod(0o755)
+        if big:
+            with open(self.launcher, "ab") as f:
+                f.truncate(512 * 1024 * 1024)
+            self.launcher.chmod(0o755)
+            self.sockfile = self.dir / "not-a-socket"
+            with open(self.sockfile, "wb") as f:
+                f.truncate(512 * 1024 * 1024)
         self.terp = FakeTerp(str(self.dir / "terp.sock"), state, subscribe=subscribe, subscribe_closes=subscribe_closes)
         if up:
             self.terp.start()
@@ -59,7 +66,7 @@ class Widget:
         ctl.listen(1)
         ctl.settimeout(self.WAIT)
         env = os.environ | dict(QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software", QT_QPA_PLATFORMTHEME="", QT_STYLE_OVERRIDE="", MALLOC_CONF="narenas:1",
-                                TERP_TEST_CTL=str(self.dir / "ctl"), TERP_TEST_PLUGIN=str(HERE.parent), TERP_TEST_SOCK=sock or self.terp.path,
+                                TERP_TEST_CTL=str(self.dir / "ctl"), TERP_TEST_PLUGIN=str(HERE.parent), TERP_TEST_SOCK=sock or (str(self.sockfile) if big else self.terp.path),
                                 TERP_TEST_LAUNCHERS=json.dumps([str(self.dir / "nowhere"), launcher or str(self.launcher)]))
         self.log = self.dir / "log"
         self.proc = subprocess.Popen(["quickshell", "-p", str(self.dir / "config"), "--no-color"], env=env, stdin=subprocess.DEVNULL,
@@ -511,10 +518,12 @@ def live_states(w):
 
 
 def live_clicks(w):
-    """Clicks still check a fresh status first, on a second connection."""
+    """Clicks send at once on a second connection from the pushed state, with no status read."""
     w.until(key="ready")
+    at = time.monotonic()
     w.tell(press="middle")
     w.until(key="listening", seconds=2)
+    assert "status" not in w.sent(at), w.sent(at)
     assert w.commands() == ["talk"], w.commands()
     w.tell(press="middle")
     w.until(key="ready", seconds=2)
@@ -544,15 +553,36 @@ def live_bad_event(w):
     w.until(key="ready", seconds=4)
 
 
-def live_fresh_status(w):
-    """A click decides with its fresh status reply, even when an event arrives after the request."""
+def live_click_uses_pushed_state(w):
+    """While subscribed, a click decides on the pushed state and sends no status request."""
     w.until(key="needsAnswer")
-    w.terp.mode, w.terp.hold = "slow", 1.0
+    at = time.monotonic()
     w.tell(act="talk", want=True)
+    w.until(popup=True, seconds=2)
+    time.sleep(.3)
+    assert w.sent(at) == [], w.sent(at)
+    assert w.terp.accepted == 1, w.terp.accepted
+
+
+def decline_is_not_sent_for_another_question(w):
+    """A decline clicked for one question is not sent after another has taken its place."""
+    w.until(key="needsAnswer")
+    w.terp.mode, w.terp.hold = "slow_now", 1.0
+    w.tell(act="stop", declines=True)
     w.arrives()
-    w.terp.put("listening")
-    w.until(popup=True, seconds=3)
+    w.terp.put("ready")
+    w.terp.put("needsAnswer")
+    w.until(popup=True, seconds=4)
+    time.sleep(.3)
     assert w.commands() == [], w.commands()
+
+
+def big_paths(w):
+    """A large launcher and a regular file at the socket path are not read into the shell."""
+    w.until(key="notRunning", seconds=5)
+    text = Path(f"/proc/{w.proc.pid}/status").read_text()
+    rss = int(next(l for l in text.splitlines() if l.startswith("VmRSS:")).split()[1])
+    assert rss < 400 * 1024, f"shell RSS {rss} kB"
 
 
 def live_cmd_bad(w):
@@ -601,7 +631,9 @@ TESTS = {
     a_hidden_bar_drops_clicks: ({}, 0), hung_then_killed: ({}, 5), waits_grow: ({}, 6),
     live_states: (dict(subscribe=True), 0), live_clicks: (dict(subscribe=True), 0),
     live_restart: (dict(subscribe=True), 9), live_bad_event: (dict(subscribe=True), 9),
-    live_fresh_status: (dict(state="needsAnswer", subscribe=True), 0),
+    live_click_uses_pushed_state: (dict(state="needsAnswer", subscribe=True), 0),
+    decline_is_not_sent_for_another_question: (dict(state="needsAnswer"), 0),
+    big_paths: (dict(up=False, big=True), 0),
     live_cmd_bad: (dict(subscribe=True), 9),
     live_refused_fallback: (dict(subscribe=False, subscribe_closes=True), 9),
     live_slow_start: (dict(up=False, subscribe=False, subscribe_closes=True), 9),

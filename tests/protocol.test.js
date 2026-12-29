@@ -43,7 +43,10 @@ test("no QML file writes to the socket around the list", () => {
   const qml = fs.readdirSync(root).filter(f => f.endsWith(".qml")).map(f => fs.readFileSync(path.join(root, f), "utf8")).join("\n")
   assert.equal(qml.match(/\.write\(/g).length, 2)
   assert.equal(qml.match(/execDetached\(/g).length, 1)
-  assert.doesNotMatch(qml, /\bProcess\s*\{|XMLHttpRequest|bar\.run\(|"cmd"/)
+  assert.doesNotMatch(qml, /XMLHttpRequest|bar\.run\(|"cmd"/)
+  assert.doesNotMatch(qml, /FileView/)
+  assert.equal(qml.match(/\bProcess\s*\{/g).length, 3)
+  assert.equal(qml.match(/"\/usr\/bin\/test"/g).length, 1)
 })
 
 test("every Text is plain", () => {
@@ -56,7 +59,7 @@ test("every Text is plain", () => {
 test("no socket text gets through", () => {
   const evil = '<img src="https://example.invalid/x">'
   const got = P.readStatus(reply({ question: evil, shortcut_note: evil, mood: evil, source: evil }, { version: evil, problems: [{ why: evil }] }))
-  assert.deepEqual(got, { phase: "asleep", open: false, muted: false, failed: false, ready: true, window: true })
+  assert.deepEqual(got, { phase: "asleep", open: false, muted: false, failed: false, ready: true, asked: null, window: true })
   assert.equal(P.readStatus(reply({ phase: evil })), null)
 })
 
@@ -77,7 +80,7 @@ test("subscribe events replace the state and keep window when parts is absent", 
   const prev = P.readStatus(reply({}))
   const state = { phase: "listening", open: true, muted: false, failed: false, ready: true, question: "", shortcut: "<img src=x>" }
   const ev = extra => JSON.stringify({ event: "state", state, ...extra })
-  assert.deepEqual(P.readEvent(ev({}), prev), { phase: "listening", open: true, muted: false, failed: false, ready: true, window: true })
+  assert.deepEqual(P.readEvent(ev({}), prev), { phase: "listening", open: true, muted: false, failed: false, ready: true, asked: null, window: true })
   assert.equal(P.readEvent(ev({ parts: { window: "no" } }), prev).window, false)
   assert.equal(P.readEvent(ev({ parts: {} }), prev).window, false)
   assert.equal(P.readEvent(ev({ parts: [] }), prev).window, false)
@@ -88,6 +91,13 @@ test("subscribe events replace the state and keep window when parts is absent", 
     JSON.stringify({ event: "state", state: { ...state, failed: null } }), JSON.stringify({ event: "state", state: { ...state, ready: undefined } }),
     JSON.stringify({ event: "state", state: { ...state, pad: "x".repeat(P.MAX_LINE) } })]
   for (const line of bad) assert.equal(P.readEvent(line, prev), null, line.slice(0, 60))
+})
+
+test("asked is kept only when it is a finite number", () => {
+  assert.equal(P.readStatus(reply({ asked: 12.5 })).asked, 12.5)
+  for (const asked of [undefined, null, "12.5", true, [], {}])
+    assert.equal(P.readStatus(reply({ asked })).asked, null, String(asked))
+  assert.equal(P.readStatus('{"ok":true,"state":{"phase":"asleep","open":false,"muted":false,"failed":false,"ready":true,"asked":1e999}}').asked, null)
 })
 
 test("acknowledgements", () => {
@@ -173,6 +183,16 @@ test("a toggle says what it wants to end up with", () => {
     assert.equal(decide({ command: "talk", want }, listening), "refuse", String(want))
     assert.equal(decide({ command: "mute", want }, listening), "refuse", String(want))
   }
+})
+
+test("a decline names the question it answers", () => {
+  const one = status({ phase: "holding", open: true, asked: 100 })
+  const other = status({ phase: "holding", open: true, asked: 200 })
+  const unknown = status({ phase: "holding", open: true })
+  assert.equal(decide({ command: "stop", declines: true, asked: 100 }, one), "send")
+  assert.equal(decide({ command: "stop", declines: true, asked: 100 }, other), "ask")
+  assert.equal(decide({ command: "stop", declines: true, asked: 100 }, unknown), "send")
+  assert.equal(decide({ command: "stop", declines: true }, one), "send")
 })
 
 test("a click is for now, and only a stop is never too late", () => {

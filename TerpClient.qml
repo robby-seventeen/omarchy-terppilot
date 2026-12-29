@@ -6,7 +6,7 @@ import Quickshell.Io
 import "Protocol.js" as Protocol
 
 // One persistent connection to TerpPilot. Requests go out one at a time, and
-// every click is checked against a fresh status before it is sent.
+// every click is decided against the newest state before it is sent.
 Item {
   id: root
   visible: false
@@ -19,7 +19,7 @@ Item {
 
   readonly property var view: Protocol.view(link, status, launcher !== "", starting || warming)
   readonly property bool connected: link === "up" && status !== null
-  readonly property string launcher: firstLauncher.found ? firstLauncher.path : secondLauncher.found ? secondLauncher.path : ""
+  readonly property string launcher: firstLauncher.found ? firstLauncher.target : secondLauncher.found ? secondLauncher.target : ""
   // TerpPilot is there, and says that it is still starting.
   readonly property bool warming: refusals > 0 && link !== "bad"
 
@@ -37,8 +37,9 @@ Item {
   property string waiting: ""
   property string cmdKept: ""
   property string cmdWaiting: ""
-  property int liveSeq: 0
-  property int cmdSeq: 0
+  property bool cmdSettling: false
+  property bool cmdSettleFrom: false
+  property string cmdSettleField: ""
   property var intents: []
   property int failures: 0
   property int refusals: 0
@@ -52,7 +53,7 @@ Item {
   function act(command, want, declines) {
     if (!connected || intents.length >= 4) return
     notice = ""
-    intents = intents.concat([{ command: command, want: want, declines: declines === true, at: Date.now() }])
+    intents = intents.concat([{ command: command, want: want, declines: declines === true, asked: declines === true && status ? status.asked : null, at: Date.now() }])
     activeUntil = Date.now() + 10000
     if (live) cmdTurn()
     else poll()
@@ -79,11 +80,20 @@ Item {
 
   function attempt() {
     if (paused || socket.connected) return
-    firstLauncher.reload()
-    secondLauncher.reload()
+    probe(firstLauncher, "-f", launcherPaths[0] || "")
+    probe(secondLauncher, "-f", launcherPaths[1] || "")
     // Quickshell logs a warning for each failed connection, so look for the socket first.
-    if (socketPath !== "") socketProbe.reload()
+    if (socketPath !== "") probe(socketProbe, "-S", socketPath)
     else down()
+  }
+
+  function probe(proc, flag, path) {
+    if (path === "") { proc.found = false; return }
+    if (proc.running) return
+    proc.target = path
+    proc.settled = false
+    proc.command = ["/usr/bin/test", flag, path]
+    proc.running = true
   }
 
   function poll() {
@@ -118,12 +128,33 @@ Item {
 
   function cmdTurn() {
     if (!live || cmdWaiting !== "" || intents.length === 0) return
-    if (cmdSocket.connected) {
-      cmdSeq = liveSeq
-      sendCmd("status")
-    } else {
-      cmdSocket.path = socketPath
-      cmdSocket.connected = true
+    if (!status) return
+    while (intents.length > 0) {
+      if (cmdWaiting !== "") return
+      const intent = intents[0]
+      // The stream (or the timer) says when a toggle's result is in.
+      if (cmdSettling && (intent.command === "talk" || intent.command === "mute")) return
+      const what = Protocol.decide(intent, status, Date.now())
+      if (what === "send") {
+        if (!cmdSocket.connected) {
+          cmdSocket.path = socketPath
+          cmdSocket.connected = true
+          return
+        }
+        intents = intents.slice(1)
+        // Commands answer before they are done. A toggle flips this field, so
+        // the stream (or the timer) says when the next click is safe to decide.
+        if (intent.command === "talk" || intent.command === "mute") {
+          cmdSettleField = intent.command === "talk" ? "open" : "muted"
+          cmdSettleFrom = status[cmdSettleField]
+        }
+        sendCmd(intent.command)
+        return
+      }
+      intents = intents.slice(1)
+      if (what === "refuse") notice = "refused"
+      if (what === "late") notice = "late"
+      if (what === "ask") questionOpen()
     }
   }
 
@@ -147,36 +178,17 @@ Item {
     var asked = cmdWaiting
     cmdWaiting = ""
     cmdTimer.stop()
-    if (asked === "status") {
-      var next = Protocol.readStatus(line)
-      if (!next) {
-        cmdFail()
-        return false
-      }
-      // The stream owns what is shown. A reply may predate an event that arrived
-      // after the request, so only paint it when nothing newer came meanwhile.
-      if (liveSeq === cmdSeq) applyStatus(next)
-      if (intents.length > 0) {
-        const intent = intents[0]
-        intents = intents.slice(1)
-        const what = Protocol.decide(intent, next, Date.now())
-        if (what === "send") {
-          sendCmd(intent.command)
-          return true
-        }
-        if (what === "refuse") notice = "refused"
-        if (what === "late") notice = "late"
-        if (what === "ask") questionOpen()
-      }
-      cmdTurn()
-      return true
-    }
     const ok = Protocol.readAck(line)
     if (ok === null) {
       cmdFail()
       return false
     }
     if (!ok) notice = "refused"
+    if (ok && (asked === "talk" || asked === "mute") && status && status[cmdSettleField] === cmdSettleFrom) {
+      cmdSettling = true
+      cmdSettleTimer.restart()
+      return true
+    }
     cmdTurn()
     return true
   }
@@ -185,6 +197,8 @@ Item {
     cmdKept = ""
     cmdWaiting = ""
     cmdTimer.stop()
+    cmdSettling = false
+    cmdSettleTimer.stop()
     if (live) {
       fail()
       return
@@ -199,6 +213,8 @@ Item {
       cmdKept = ""
       cmdWaiting = ""
       cmdTimer.stop()
+      cmdSettling = false
+      cmdSettleTimer.stop()
       if (had) {
         fail()
         return
@@ -216,6 +232,8 @@ Item {
     cmdKept = ""
     cmdWaiting = ""
     cmdTimer.stop()
+    cmdSettling = false
+    cmdSettleTimer.stop()
     if (cmdSocket.connected) cmdSocket.connected = false
   }
 
@@ -303,6 +321,7 @@ Item {
         if (!liveEvent(got.lines[i])) return
       } else if (!answer(got.lines[i])) return
     }
+    if (live) cmdTurn()
   }
 
   function liveEvent(line) {
@@ -311,8 +330,11 @@ Item {
       fail()
       return false
     }
-    liveSeq++
     applyStatus(next)
+    if (cmdSettling && status[cmdSettleField] !== cmdSettleFrom) {
+      cmdSettling = false
+      cmdSettleTimer.stop()
+    }
     return true
   }
 
@@ -325,7 +347,6 @@ Item {
       if (snapshot) {
         live = true
         applyStatus(snapshot)
-        cmdTurn()
         return true
       }
       // A TerpPilot before the subscribe stream says no and keeps the connection.
@@ -441,38 +462,63 @@ Item {
     onTriggered: root.cmdFail()
   }
 
-  component Launcher: FileView {
-    property bool found: false
-    printErrors: false
-    onLoaded: found = true
-    onLoadFailed: found = false
-  }
-
-  Launcher {
-    id: firstLauncher
-    path: root.launcherPaths[0] || ""
-  }
-
-  Launcher {
-    id: secondLauncher
-    path: root.launcherPaths[1] || ""
-  }
-
-  FileView {
-    id: socketProbe
-    path: root.socketPath
-    printErrors: false
-    onLoaded: root.down()
-    onLoadFailed: function(error) {
-      if (root.paused || socket.connected) return
-      // A socket exists but is no regular file.
-      if (error !== FileViewError.NotAFile) {
-        root.down()
-        return
+  Timer {
+    id: cmdSettleTimer
+    interval: 1000
+    onTriggered: {
+      if (root.status && root.cmdSettleField !== "" && root.status[root.cmdSettleField] === root.cmdSettleFrom) {
+        let dropped = false
+        root.intents = root.intents.filter(function(intent) {
+          if (intent.command !== "talk" && intent.command !== "mute") return true
+          dropped = true
+          return false
+        })
+        if (dropped) root.notice = "late"
       }
+      root.cmdSettling = false
+      root.cmdTurn()
+    }
+  }
+
+  Process {
+    id: firstLauncher
+    property string target: ""
+    property bool found: false
+    property bool settled: true
+    onExited: function(code) {
+      settled = true
+      if (target !== (root.launcherPaths[0] || "")) { found = false; root.attempt(); return }
+      found = code === 0
+    }
+    onRunningChanged: if (!running && !settled) { settled = true; found = false }
+  }
+
+  Process {
+    id: secondLauncher
+    property string target: ""
+    property bool found: false
+    property bool settled: true
+    onExited: function(code) {
+      settled = true
+      if (target !== (root.launcherPaths[1] || "")) { found = false; root.attempt(); return }
+      found = code === 0
+    }
+    onRunningChanged: if (!running && !settled) { settled = true; found = false }
+  }
+
+  Process {
+    id: socketProbe
+    property string target: ""
+    property bool settled: true
+    onExited: function(code) {
+      settled = true
+      if (root.paused || socket.connected) return
+      if (target !== root.socketPath) { root.attempt(); return }
+      if (code !== 0) { root.down(); return }
       socket.path = root.socketPath
       socket.connected = true
     }
+    onRunningChanged: if (!running && !settled) { settled = true; root.down() }
   }
 
   Socket {

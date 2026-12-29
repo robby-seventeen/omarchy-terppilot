@@ -53,14 +53,14 @@ The popup has Talk, Stop, Mute, Type, and Open TerpPilot.
 
 - No network access, no telemetry, and no files written. The install guide opens in your browser, and only when you click it.
 - It talks only to TerpPilot's socket on your own PC, and can send seven messages: `status`, `subscribe`, `talk`, `stop`, `mute`, `type`, and `show`.
-- From each reply it keeps the phase and five yes-or-no values. Any text in a reply is thrown away.
-- The only program it starts is TerpPilot, when you click Start.
+- From each reply it keeps the phase, five yes-or-no values and when a question was asked. Any text in a reply is thrown away.
+- It starts TerpPilot when you click Start, and runs `/usr/bin/test` to check that TerpPilot and its socket exist. No file contents are read.
 
 ## Known limits
 
 - TerpPilot before the `subscribe` stream (Linux preview `next` at `cb20eeca`) does not know that command, so the widget asks it for status: every second while something is going on, every 5 seconds when idle. Listening started with TerpPilot's own key can then show up to 5 seconds late, and a short failure can be missed. Newer versions push each change as it happens.
 - After TerpPilot is started some other way, it can take up to 15 seconds to show. Opening the popup looks at once.
-- A question that comes up in the instant between the widget's check and its click would be declined by a stop, and would find the microphone open after a talk. Only TerpPilot could close that gap.
+- While subscribed, a click acts on the pushed state with no separate status read, and a decline carries the question's asked time so it is not sent for a different question. A status change can still land just before a click fires or just before TerpPilot acts on its command: a toggle can reverse, a question can be answered without being seen, and a change arriving as the button is clicked changes what it does. Without the stream, clicks read status first and a quick second toggle can use state from before the first took effect. Only TerpPilot can close these gaps.
 - A click is dropped if TerpPilot takes more than 2 seconds to answer, or if the bar is hidden first. A stop is the exception: it is sent however late.
 - While TerpPilot is still starting, the popup says "Starting TerpPilot." After about a minute of that it shows as Trouble, until TerpPilot answers.
 - The widget knows TerpPilot's phases by name. If a newer TerpPilot adds one, it shows as Trouble until the plugin is updated.

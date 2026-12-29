@@ -9,7 +9,7 @@ STATES = {
     "working": dict(phase="working"), "needsAnswer": dict(phase="holding", open=True), "trouble": dict(failed=True),
     "setup": dict(ready=False), "opening": dict(phase="opening", open=True), "needsAnswerMuted": dict(phase="holding", open=True, muted=True),
 }
-MODES = ("ok", "malformed", "notjson", "badphase", "badtype", "oversized", "endless", "flood", "twoline", "slow", "silent", "drop", "chunked", "refuse", "markup", "starting", "closing")
+MODES = ("ok", "malformed", "notjson", "badphase", "badtype", "oversized", "endless", "flood", "twoline", "slow", "slow_now", "silent", "drop", "chunked", "refuse", "markup", "starting", "closing")
 STARTING = b'{"ok": false, "error": "TerpPilot is still starting."}\n'            # what TerpPilot says when asked too early
 
 
@@ -23,11 +23,16 @@ class FakeTerp:
         self.hold = 0.0                 # seconds a "slow" or "starting" answer is kept back
         self.not_yet = None             # how many "starting" answers come before it is "ok" again. None: no end
         self.accept_times = []
+        self.asked = time.time()
         self.put(state)
         self.server = None
 
     def put(self, state):
+        prev = self.state["phase"] if getattr(self, "state", None) else None
         self.state = dict(phase="asleep", open=False, muted=False, failed=False, ready=True, question="", **{}) | STATES[state]
+        if self.state["phase"] == "holding" and prev != "holding":
+            self.asked += 1.0
+        self.state["asked"] = self.asked
         self._publish()
 
     def _publish(self):
@@ -132,6 +137,8 @@ class FakeTerp:
     def _answer(self, c, cmd):
         s, mode = self.state, self.mode
         if cmd != "status":
+            if mode == "malformed":
+                return c.sendall(b'{"ok": true, "state": {"phase": \n')
             if mode == "refuse":
                 return c.sendall(b'{"ok": false, "error": "<b>There is no window.</b>"}\n')
             if cmd == "talk":
@@ -140,6 +147,7 @@ class FakeTerp:
                 self.put("ready")
             elif cmd == "mute" and s["open"]:
                 s["muted"] = not s["muted"]
+                self._publish()
             return c.sendall(b'{"ok": true}\n')
         good = json.dumps(self._status()).encode() + b"\n"
         if mode == "malformed":
@@ -162,6 +170,9 @@ class FakeTerp:
         elif mode == "slow":
             time.sleep(self.hold or 2.5)
             c.sendall(good)
+        elif mode == "slow_now":
+            time.sleep(self.hold or 2.5)
+            c.sendall(json.dumps(self._status()).encode() + b"\n")
         elif mode == "starting":
             time.sleep(self.hold)
             if self.not_yet is not None:

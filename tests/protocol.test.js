@@ -9,7 +9,7 @@ const captures = path.join(root, "feasibility", "captures")
 const capture = name => JSON.stringify(JSON.parse(fs.readFileSync(path.join(captures, name + ".json"), "utf8")))
 const up = line => P.view("up", P.readStatus(line), true, false)
 const reply = (state, more) => JSON.stringify({
-  ok: true, parts: { window: "yes" },
+  ok: true, guards: true, parts: { window: "yes" },
   state: { phase: "asleep", open: false, muted: false, failed: false, ready: true, ...state }, ...more
 })
 
@@ -29,14 +29,50 @@ test("the live Omarchy session maps in order", () => {
     ["ready", "listening", "muted", "listening", "working", "listening", "working", "needsAnswer", "working", "listening", "ready"])
 })
 
+const asRequest = line => {
+  assert.ok(line.endsWith("\n") && line.indexOf("\n") === line.length - 1, line)
+  return JSON.parse(line)
+}
+
 test("only allowed commands can be sent", () => {
-  assert.deepEqual(Object.keys(P.REQUESTS).sort(), ["mute", "show", "status", "stop", "subscribe", "talk", "type"])
+  assert.deepEqual([...P.COMMANDS].sort(), ["mute", "show", "status", "stop", "subscribe", "talk", "type"])
   for (const bad of ["yes", "no", "do", "act", "look", "check", "question", "say", "undo", "quit", "toString", "__proto__", "", undefined])
     assert.equal(P.request(bad), "", String(bad))
-  for (const [name, line] of Object.entries(P.REQUESTS)) {
-    assert.equal(JSON.parse(line).cmd, name)
-    assert.ok(line.endsWith("\n") && line.indexOf("\n") === line.length - 1)
-  }
+  for (const name of ["status", "subscribe", "type", "show"]) assert.equal(asRequest(P.request(name)).cmd, name)
+  const ready = P.readStatus(reply({})), listening = P.readStatus(reply({ phase: "listening", open: true })), holding = P.readStatus(reply({ phase: "holding", open: true, asked: 42 }))
+  assert.deepEqual(asRequest(P.request("talk", { want: true }, ready)), { cmd: "talk", want: true, expect: { open: false, asked: null } })
+  assert.deepEqual(asRequest(P.request("mute", { want: true }, listening)), { cmd: "mute", want: true, expect: { open: true, muted: false, asked: null } })
+  assert.deepEqual(asRequest(P.request("mute", { want: true }, holding)), { cmd: "mute", want: true, expect: { open: true, muted: false, asked: 42 } })
+  assert.deepEqual(asRequest(P.request("stop", {}, ready)), { cmd: "stop", expect: { asked: null } })
+  assert.deepEqual(asRequest(P.request("stop", { declines: true, asked: 42 }, holding)), { cmd: "stop", expect: { asked: 42 } })
+  for (const name of ["talk", "mute", "stop"]) assert.equal(P.request(name), "", name)
+})
+
+test("actions cannot be sent without checked state", () => {
+  const ready = P.readStatus(reply({})), holding = P.readStatus(reply({ phase: "holding", open: true, asked: 42 })), unknown = P.readStatus(reply({ phase: "holding", open: true }))
+  assert.equal(P.request("talk", {}, ready), "")
+  assert.equal(P.request("talk", { want: true }, holding), "")
+  assert.equal(P.request("talk", { want: "yes" }, ready), "")
+  assert.equal(P.request("mute", { want: true }, ready), "")
+  assert.equal(P.request("mute", { want: "yes" }, holding), "")
+  assert.equal(P.request("stop", {}, null), "")
+  assert.equal(P.request("stop", { declines: true, asked: 42 }, unknown), "")
+  assert.equal(P.request("stop", { declines: true, asked: 41 }, holding), "")
+  assert.equal(P.request("stop", { declines: true, asked: 42 }, ready), "")
+  assert.equal(P.request("stop", { declines: true }, holding), "")
+  assert.equal(P.request("stop", { declines: true, asked: Infinity }, holding), "")
+  assert.equal(P.request("mute", { want: true }, { ...ready, phase: "holding", asked: null }), "")
+})
+
+test("actions need a TerpPilot that checks state", () => {
+  const old = { ...P.readStatus(reply({})), guards: false }
+  assert.equal(old.guards, false)
+  for (const intent of [{ command: "talk", want: true }, { command: "mute", want: true }, { command: "stop" }]) assert.equal(decide(intent, old), "refuse")
+  assert.equal(P.request("talk", { want: true }, old), "")
+  assert.equal(P.request("mute", { want: true }, { ...old, open: true }), "")
+  assert.equal(P.request("stop", {}, old), "")
+  const plain = JSON.stringify({ ok: true, state: { phase: "asleep", open: false, muted: false, failed: false, ready: true }, parts: { window: "yes" } })
+  assert.equal(P.readStatus(plain).guards, false)
 })
 
 test("no QML file writes to the socket around the list", () => {
@@ -59,7 +95,7 @@ test("every Text is plain", () => {
 test("no socket text gets through", () => {
   const evil = '<img src="https://example.invalid/x">'
   const got = P.readStatus(reply({ question: evil, shortcut_note: evil, mood: evil, source: evil }, { version: evil, problems: [{ why: evil }] }))
-  assert.deepEqual(got, { phase: "asleep", open: false, muted: false, failed: false, ready: true, asked: null, window: true })
+  assert.deepEqual(got, { phase: "asleep", open: false, muted: false, failed: false, ready: true, asked: null, window: true, guards: true })
   assert.equal(P.readStatus(reply({ phase: evil })), null)
 })
 
@@ -80,7 +116,10 @@ test("subscribe events replace the state and keep window when parts is absent", 
   const prev = P.readStatus(reply({}))
   const state = { phase: "listening", open: true, muted: false, failed: false, ready: true, question: "", shortcut: "<img src=x>" }
   const ev = extra => JSON.stringify({ event: "state", state, ...extra })
-  assert.deepEqual(P.readEvent(ev({}), prev), { phase: "listening", open: true, muted: false, failed: false, ready: true, asked: null, window: true })
+  assert.deepEqual(P.readEvent(ev({}), prev), { phase: "listening", open: true, muted: false, failed: false, ready: true, asked: null, window: true, guards: true })
+  assert.equal(P.readEvent(ev({}), { ...prev, guards: false }).guards, false)
+  assert.equal(P.readEvent(ev({ guards: false }), prev).guards, false)
+  assert.equal(P.readEvent(ev({ guards: "yes" }), prev).guards, false)
   assert.equal(P.readEvent(ev({ parts: { window: "no" } }), prev).window, false)
   assert.equal(P.readEvent(ev({ parts: {} }), prev).window, false)
   assert.equal(P.readEvent(ev({ parts: [] }), prev).window, false)
@@ -93,11 +132,14 @@ test("subscribe events replace the state and keep window when parts is absent", 
   for (const line of bad) assert.equal(P.readEvent(line, prev), null, line.slice(0, 60))
 })
 
-test("asked is kept only when it is a finite number", () => {
-  assert.equal(P.readStatus(reply({ asked: 12.5 })).asked, 12.5)
+test("asked is kept only while a question is open and it is finite", () => {
+  const holding = asked => P.readStatus(reply({ phase: "holding", asked }))
+  assert.equal(holding(12.5).asked, 12.5)
   for (const asked of [undefined, null, "12.5", true, [], {}])
-    assert.equal(P.readStatus(reply({ asked })).asked, null, String(asked))
-  assert.equal(P.readStatus('{"ok":true,"state":{"phase":"asleep","open":false,"muted":false,"failed":false,"ready":true,"asked":1e999}}').asked, null)
+    assert.equal(holding(asked).asked, null, String(asked))
+  assert.equal(holding(1e999).asked, null)
+  assert.equal(P.readStatus(reply({ asked: 12.5 })).asked, null)
+  assert.equal(P.readStatus(reply({ phase: "working", asked: 12.5 })).asked, null)
 })
 
 test("acknowledgements", () => {
@@ -148,10 +190,11 @@ const status = more => P.readStatus(reply(more))
 const decide = (intent, s) => P.decide({ at: 1000, ...intent }, s, 1500)
 
 test("clicks are checked against the fresh status", () => {
-  const holding = status({ phase: "holding", open: true }), listening = status({ phase: "listening", open: true }), asleep = status({})
+  const holding = status({ phase: "holding", open: true, asked: 100 }), listening = status({ phase: "listening", open: true }), asleep = status({})
   assert.equal(decide({ command: "stop" }, holding), "ask")
-  assert.equal(decide({ command: "stop", declines: "true" }, holding), "ask")
-  assert.equal(decide({ command: "stop", declines: true }, holding), "send")
+  assert.equal(decide({ command: "stop", declines: "true", asked: 100 }, holding), "ask")
+  assert.equal(decide({ command: "stop", declines: true, asked: 100 }, holding), "send")
+  assert.equal(decide({ command: "stop", declines: true }, holding), "ask")
   assert.equal(decide({ command: "stop" }, listening), "send")
   assert.equal(decide({ command: "talk", want: false }, holding), "ask")
   assert.equal(decide({ command: "talk", want: true }, asleep), "send")
@@ -166,13 +209,14 @@ test("clicks are checked against the fresh status", () => {
 })
 
 test("nothing makes TerpPilot hear while a question is open", () => {
-  const heard = status({ phase: "holding", open: true }), muted = status({ phase: "holding", open: true, muted: true }), closed = status({ phase: "holding" })
+  const heard = status({ phase: "holding", open: true, asked: 100 }), muted = status({ phase: "holding", open: true, muted: true, asked: 100 }), closed = status({ phase: "holding", asked: 100 })
   for (const s of [heard, muted, closed]) for (const want of [true, false]) assert.equal(decide({ command: "talk", want }, s), "ask")
   assert.equal(decide({ command: "mute", want: false }, muted), "ask")
   assert.equal(decide({ command: "mute", want: true }, heard), "send")
   assert.equal(decide({ command: "mute", want: true }, muted), "skip")
   assert.equal(decide({ command: "mute", want: false }, heard), "skip")
   for (const want of [true, false]) assert.equal(decide({ command: "mute", want }, closed), "skip")
+  assert.equal(decide({ command: "mute", want: true }, status({ phase: "holding", open: true })), "ask")
   // with no question, unmute is an ordinary click
   assert.equal(decide({ command: "mute", want: false }, status({ phase: "listening", open: true, muted: true })), "send")
 })
@@ -191,13 +235,16 @@ test("a decline names the question it answers", () => {
   const unknown = status({ phase: "holding", open: true })
   assert.equal(decide({ command: "stop", declines: true, asked: 100 }, one), "send")
   assert.equal(decide({ command: "stop", declines: true, asked: 100 }, other), "ask")
-  assert.equal(decide({ command: "stop", declines: true, asked: 100 }, unknown), "send")
-  assert.equal(decide({ command: "stop", declines: true }, one), "send")
+  assert.equal(decide({ command: "stop", declines: true, asked: 100 }, unknown), "ask")
+  assert.equal(decide({ command: "stop", declines: true }, one), "ask")
+  assert.equal(decide({ command: "stop", declines: true, asked: null }, one), "ask")
+  assert.equal(decide({ command: "stop", declines: true, asked: 100 }, status({})), "refuse")
+  assert.equal(decide({ command: "stop", declines: true, asked: 100 }, status({ phase: "working" })), "refuse")
 })
 
 test("a click is for now, and only a stop is never too late", () => {
   const asleep = status({}), working = status({ phase: "working" }), listening = status({ phase: "listening", open: true })
-  const holding = status({ phase: "holding", open: true }), at = 50000
+  const holding = status({ phase: "holding", open: true, asked: 100 }), at = 50000
   for (const [age, fresh] of [[0, true], [P.CLICK_MS, true], [P.CLICK_MS + 1, false], [600000, false], [-1, false], [NaN, false]]) {
     const now = at + age, late = fresh ? "send" : "late"
     assert.equal(P.decide({ command: "talk", want: true, at }, asleep, now), late, `talk after ${age}`)
@@ -208,11 +255,12 @@ test("a click is for now, and only a stop is never too late", () => {
     assert.equal(P.decide({ command: "stop", at }, working, now), "send", `stop after ${age}`)
     assert.equal(P.decide({ command: "stop", at }, holding, now), "ask", `stop at a question after ${age}`)
     // an old click never says no to a question: another one may have taken its place
-    assert.equal(P.decide({ command: "stop", declines: true, at }, holding, now), fresh ? "send" : "ask", `decline after ${age}`)
+    assert.equal(P.decide({ command: "stop", declines: true, asked: 100, at }, holding, now), fresh ? "send" : "ask", `decline after ${age}`)
+    assert.equal(P.decide({ command: "stop", declines: true, at }, holding, now), "ask", `decline without id after ${age}`)
   }
   for (const at of [undefined, null, "49000", {}]) {
     assert.equal(P.decide({ command: "talk", want: true, at }, asleep, 50000), "late", String(at))
-    assert.equal(P.decide({ command: "stop", declines: true, at }, holding, 50000), "ask", String(at))
+    assert.equal(P.decide({ command: "stop", declines: true, asked: 100, at }, holding, 50000), "ask", String(at))
   }
   assert.equal(P.CLICK_MS, 2000)
 })

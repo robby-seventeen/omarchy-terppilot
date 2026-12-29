@@ -26,11 +26,11 @@ EXPECTED_WARNINGS = (
 class Widget:
     WAIT = 20                                               # seconds for the shell to come up
 
-    def __init__(self, state="ready", up=True, installed=True, sock="", launcher="", subscribe=False, subscribe_closes=False, big=False):
+    def __init__(self, state="ready", up=True, installed=True, sock="", launcher="", subscribe=False, subscribe_closes=False, big=False, hide_asked=False, guards=True):
         self.dir = Path(tempfile.mkdtemp(prefix="terp-live-"))
         self.proc = self.terp = None
         try:
-            self._begin(state, up, installed, sock, launcher, subscribe, subscribe_closes, big)
+            self._begin(state, up, installed, sock, launcher, subscribe, subscribe_closes, big, hide_asked, guards)
         except BaseException:                               # the shell never came: leave no process and no folder behind
             if self.proc:
                 self.proc.kill()
@@ -40,7 +40,7 @@ class Widget:
             shutil.rmtree(self.dir, ignore_errors=True)
             raise
 
-    def _begin(self, state, up, installed, sock, launcher, subscribe, subscribe_closes, big):
+    def _begin(self, state, up, installed, sock, launcher, subscribe, subscribe_closes, big, hide_asked, guards):
         (self.dir / "config").mkdir()
         for item in SHELL.iterdir():
             if item.name != "shell.qml":
@@ -57,7 +57,7 @@ class Widget:
             self.sockfile = self.dir / "not-a-socket"
             with open(self.sockfile, "wb") as f:
                 f.truncate(512 * 1024 * 1024)
-        self.terp = FakeTerp(str(self.dir / "terp.sock"), state, subscribe=subscribe, subscribe_closes=subscribe_closes)
+        self.terp = FakeTerp(str(self.dir / "terp.sock"), state, subscribe=subscribe, subscribe_closes=subscribe_closes, hide_asked=hide_asked, guards=guards)
         if up:
             self.terp.start()
         self.seen, self.lines, self.shots = [], threading.Condition(), set()
@@ -224,6 +224,13 @@ def clicks(w):
     w.until(key="ready", seconds=8)
     time.sleep(.5)
     assert w.commands() == ["talk", "mute", "mute", "talk", "stop"], w.commands()
+    sent = [m for _, m in w.terp.got if m["cmd"] in ("talk", "mute", "stop")]
+    assert [m["cmd"] for m in sent] == ["talk", "mute", "mute", "talk", "stop"], sent
+    assert sent[0] == {"cmd": "talk", "want": True, "expect": {"open": False, "asked": None}}, sent[0]
+    assert sent[1] == {"cmd": "mute", "want": True, "expect": {"open": True, "muted": False, "asked": None}}, sent[1]
+    assert sent[2] == {"cmd": "mute", "want": False, "expect": {"open": True, "muted": True, "asked": None}}, sent[2]
+    assert sent[3] == {"cmd": "talk", "want": False, "expect": {"open": True, "asked": None}}, sent[3]
+    assert sent[4]["cmd"] == "stop" and sent[4]["expect"]["asked"] is None, sent[4]
     w.tell(press="left")
     w.until(popup=True, seconds=1)
     w.tell(press="left")
@@ -242,6 +249,8 @@ def stop_never_declines_by_surprise(w):
     w.tell(act="stop", declines=True)
     w.until(key="ready", seconds=2)
     assert w.commands() == ["stop"]
+    stop = [m for _, m in w.terp.got if m["cmd"] == "stop"][-1]
+    assert type(stop["expect"]["asked"]) in (int, float) and stop["expect"]["asked"] > 0, stop
 
 
 def stale_talk(w):
@@ -528,6 +537,9 @@ def live_clicks(w):
     w.tell(press="middle")
     w.until(key="ready", seconds=2)
     assert w.commands() == ["talk", "talk"], w.commands()
+    sent = [m for _, m in w.terp.got if m["cmd"] == "talk"]
+    assert sent[0] == {"cmd": "talk", "want": True, "expect": {"open": False, "asked": None}}, sent[0]
+    assert sent[1] == {"cmd": "talk", "want": False, "expect": {"open": True, "asked": None}}, sent[1]
     assert w.terp.accepted == 2, w.terp.accepted
 
 
@@ -564,6 +576,91 @@ def live_click_uses_pushed_state(w):
     assert w.terp.accepted == 1, w.terp.accepted
 
 
+def live_guard_refuses_talk_race(w):
+    """A talk click decided on the old state is refused if the microphone changed before it arrived."""
+    w.until(key="ready")
+    w.terp.race_next = "listening"
+    w.tell(press="middle")
+    w.until(key="listening", notice="refused", seconds=3)
+    time.sleep(.2)
+    assert w.terp.state["phase"] == "listening" and w.terp.state["open"], w.terp.state
+    assert w.commands() == ["talk"], w.commands()
+    sent = [m for _, m in w.terp.got if m["cmd"] == "talk"][-1]
+    assert sent == {"cmd": "talk", "want": True, "expect": {"open": False, "asked": None}}, sent
+
+
+def live_guard_refuses_mute_race(w):
+    """An unmute click is refused if the mute changed before it arrived."""
+    w.until(key="muted")
+    w.terp.race_next = "listening"
+    w.tell(act="mute", want=False)
+    w.until(key="listening", notice="refused", seconds=3)
+    time.sleep(.2)
+    assert w.terp.state["muted"] is False, w.terp.state
+    assert w.commands() == ["mute"], w.commands()
+    sent = [m for _, m in w.terp.got if m["cmd"] == "mute"][-1]
+    assert sent == {"cmd": "mute", "want": False, "expect": {"open": True, "muted": True, "asked": None}}, sent
+
+
+def live_guard_refuses_new_question(w):
+    """A stop click decided without a question is refused if a question appeared first."""
+    w.until(key="working")
+    w.terp.race_next = "needsAnswer"
+    w.tell(press="right")
+    w.until(key="needsAnswer", notice="refused", seconds=3)
+    time.sleep(.2)
+    assert w.terp.state["phase"] == "holding", w.terp.state
+    sent = [m for _, m in w.terp.got if m["cmd"] == "stop"][-1]
+    assert sent == {"cmd": "stop", "expect": {"asked": None}}, sent
+
+
+def live_decline_guard_refuses_new_question(w):
+    """A decline click is refused if another question replaced the one it saw."""
+    w.until(key="needsAnswer")
+    old = w.terp.state["asked"]
+    w.terp.race_next = "new_question"
+    w.tell(act="stop", declines=True)
+    w.until(notice="refused", seconds=3)
+    time.sleep(.2)
+    assert w.terp.state["phase"] == "holding" and w.terp.state["asked"] > old, w.terp.state
+    assert w.commands() == ["stop"], w.commands()
+    sent = [m for _, m in w.terp.got if m["cmd"] == "stop"][-1]
+    assert sent == {"cmd": "stop", "expect": {"asked": old}}, sent
+
+
+def live_old_server_refuses_actions(w):
+    """Without guard support, actions are refused rather than sent as blind toggles."""
+    w.until(key="ready")
+    w.tell(press="middle")
+    w.until(notice="refused", popup=True, seconds=2)
+    w.tell(press="right")
+    time.sleep(.2)
+    assert w.commands() == [], w.commands()
+    assert w.terp.state["phase"] == "asleep"
+
+
+def live_subscribe_without_guards_refuses_actions(w):
+    """A subscribed server without guards still refuses actions visibly."""
+    w.until(key="ready")
+    w.tell(press="middle")
+    w.until(notice="refused", popup=True, seconds=2)
+    w.tell(act="mute", want=True)
+    time.sleep(.2)
+    assert w.commands() == [], w.commands()
+
+
+def live_missing_question_id(w):
+    """A question without an identifier cannot be declined or muted by a click."""
+    w.until(key="needsAnswer")
+    w.tell(act="stop", declines=True)
+    w.until(popup=True, seconds=2)
+    w.tell(popup=False)
+    w.tell(act="mute", want=True)
+    w.until(popup=True, seconds=2)
+    time.sleep(.3)
+    assert w.commands() == [], w.commands()
+
+
 def decline_is_not_sent_for_another_question(w):
     """A decline clicked for one question is not sent after another has taken its place."""
     w.until(key="needsAnswer")
@@ -573,6 +670,18 @@ def decline_is_not_sent_for_another_question(w):
     w.terp.put("ready")
     w.terp.put("needsAnswer")
     w.until(popup=True, seconds=4)
+    time.sleep(.3)
+    assert w.commands() == [], w.commands()
+
+
+def decline_is_not_sent_when_question_is_gone(w):
+    """A decline click is dropped when the question closed before the status reply."""
+    w.until(key="needsAnswer")
+    w.terp.mode, w.terp.hold = "slow_now", 1.0
+    w.tell(act="stop", declines=True)
+    w.arrives()
+    w.terp.put("ready")
+    w.until(key="ready", seconds=4)
     time.sleep(.3)
     assert w.commands() == [], w.commands()
 
@@ -633,10 +742,18 @@ TESTS = {
     live_restart: (dict(subscribe=True), 9), live_bad_event: (dict(subscribe=True), 9),
     live_click_uses_pushed_state: (dict(state="needsAnswer", subscribe=True), 0),
     decline_is_not_sent_for_another_question: (dict(state="needsAnswer"), 0),
+    decline_is_not_sent_when_question_is_gone: (dict(state="needsAnswer"), 0),
     big_paths: (dict(up=False, big=True), 0),
     live_cmd_bad: (dict(subscribe=True), 9),
     live_refused_fallback: (dict(subscribe=False, subscribe_closes=True), 9),
     live_slow_start: (dict(up=False, subscribe=False, subscribe_closes=True), 9),
+    live_guard_refuses_talk_race: (dict(subscribe=True), 0),
+    live_guard_refuses_mute_race: (dict(state="muted", subscribe=True), 0),
+    live_guard_refuses_new_question: (dict(state="working", subscribe=True), 0),
+    live_decline_guard_refuses_new_question: (dict(state="needsAnswer", subscribe=True), 0),
+    live_missing_question_id: (dict(state="needsAnswer", subscribe=True, hide_asked=True), 0),
+    live_old_server_refuses_actions: (dict(guards=False), 0),
+    live_subscribe_without_guards_refuses_actions: (dict(subscribe=True, guards=False), 0),
 }
 
 

@@ -69,6 +69,7 @@ BarWidget {
     paused: root.underFullscreen || (!!root.bar && (root.bar.barHidden === true || root.bar.sessionLocked === true))
     // Stop would answer the question with a no, so the popup says so first.
     onQuestionOpen: root.openPopup()
+    onNoticeRaised: root.openPopup()
   }
 
   WidgetButton {

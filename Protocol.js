@@ -5,13 +5,11 @@ var MAX_LINE = 65536
 var MAX_LINES = 64
 var PHASES = ["asleep", "opening", "listening", "working", "holding"]
 
-// The only messages the plugin can send. A command not listed has no line.
+// The only commands the plugin can send. A command not listed has no line.
+var COMMANDS = ["status", "subscribe", "talk", "stop", "mute", "type", "show"]
 var REQUESTS = {
   status: '{"cmd":"status"}\n',
   subscribe: '{"cmd":"subscribe"}\n',
-  talk: '{"cmd":"talk"}\n',
-  stop: '{"cmd":"stop"}\n',
-  mute: '{"cmd":"mute"}\n',
   type: '{"cmd":"type"}\n',
   show: '{"cmd":"show","page":"home"}\n'
 }
@@ -22,7 +20,43 @@ var CLICK_MS = 2000
 // How often in a row TerpPilot may say that it is still starting.
 var WARM_TRIES = 6
 
-function request(command) {
+function isFiniteNumber(value) {
+  return typeof value === "number" && isFinite(value)
+}
+
+function hasAsked(status) {
+  return status.phase !== "holding" || isFiniteNumber(status.asked)
+}
+
+// Commands that change the microphone or stop a job carry the exact state they
+// were decided on, and microphone commands also carry the wanted result.
+// TerpPilot checks them before acting, so a state change that lands after a
+// click cannot reverse it.
+function action(command, intent, status) {
+  if (!isObject(intent) || !isObject(status) || status.guards !== true || !hasAsked(status)) return ""
+  if (command === "talk") {
+    if (typeof intent.want !== "boolean" || typeof status.open !== "boolean" || status.phase === "holding") return ""
+    return JSON.stringify({ cmd: "talk", want: intent.want, expect: { open: status.open, asked: null } }) + "\n"
+  }
+  if (command === "mute") {
+    if (typeof intent.want !== "boolean" || typeof status.open !== "boolean" || typeof status.muted !== "boolean" || !status.open) return ""
+    var question = status.phase === "holding" ? status.asked : null
+    return JSON.stringify({ cmd: "mute", want: intent.want, expect: { open: status.open, muted: status.muted, asked: question } }) + "\n"
+  }
+  if (command === "stop") {
+    if (status.phase === "holding") {
+      if (intent.declines !== true || !isFiniteNumber(intent.asked) || !isFiniteNumber(status.asked) || intent.asked !== status.asked) return ""
+      return JSON.stringify({ cmd: "stop", expect: { asked: intent.asked } }) + "\n"
+    }
+    if (intent.declines === true) return ""
+    return JSON.stringify({ cmd: "stop", expect: { asked: null } }) + "\n"
+  }
+  return ""
+}
+
+function request(command, intent, status) {
+  if (COMMANDS.indexOf(command) < 0) return ""
+  if (command === "talk" || command === "mute" || command === "stop") return action(command, intent, status)
   return Object.prototype.hasOwnProperty.call(REQUESTS, command) ? REQUESTS[command] : ""
 }
 
@@ -63,7 +97,7 @@ function readState(state) {
     muted: state.muted,
     failed: state.failed,
     ready: state.ready,
-    asked: typeof state.asked === "number" && isFinite(state.asked) ? state.asked : null
+    asked: PHASES[at] === "holding" && isFiniteNumber(state.asked) ? state.asked : null
   }
 }
 
@@ -75,6 +109,7 @@ function readStatus(line) {
   var status = readState(reply.state)
   if (!status) return null
   status.window = isObject(reply.parts) && reply.parts.window === "yes"
+  status.guards = reply.guards === true
   return status
 }
 
@@ -88,6 +123,9 @@ function readEvent(line, prev) {
   status.window = Object.prototype.hasOwnProperty.call(reply, "parts")
     ? isObject(reply.parts) && reply.parts.window === "yes"
     : !!(prev && prev.window)
+  status.guards = Object.prototype.hasOwnProperty.call(reply, "guards")
+    ? reply.guards === true
+    : !!(prev && prev.guards)
   return status
 }
 
@@ -121,11 +159,15 @@ function decide(intent, status, now) {
   var age = typeof intent.at === "number" ? now - intent.at : NaN
   var fresh = age >= 0 && age <= CLICK_MS
   var asking = status.phase === "holding"
+  if ((intent.command === "talk" || intent.command === "mute" || intent.command === "stop") && status.guards !== true) return "refuse"
   if (intent.command === "stop") {
-    if (!asking) return "send"
-    if (intent.declines !== true || !fresh) return "ask"
-    // The click answered one question; another may have taken its place since.
-    if (typeof intent.asked === "number" && typeof status.asked === "number" && intent.asked !== status.asked) return "ask"
+    if (asking) {
+      if (intent.declines !== true || !fresh) return "ask"
+      // The click answered one question; another may have taken its place since.
+      if (!isFiniteNumber(intent.asked) || !isFiniteNumber(status.asked) || intent.asked !== status.asked) return "ask"
+      return "send"
+    }
+    if (intent.declines === true) return "refuse"
     return "send"
   }
   if (!fresh) return "late"
@@ -137,6 +179,7 @@ function decide(intent, status, now) {
   case "mute":
     if (typeof intent.want !== "boolean") return "refuse"
     if (!status.open || status.muted === intent.want) return "skip"
+    if (asking && !isFiniteNumber(status.asked)) return "ask"
     // Hearing again while a question is open could let a stray "yes" through, as with talk.
     return asking && !intent.want ? "ask" : "send"
   case "type":
@@ -162,7 +205,7 @@ function retryDelay(failures, eager) {
 
 if (typeof module !== "undefined") {
   module.exports = {
-    MAX_LINE: MAX_LINE, MAX_LINES: MAX_LINES, PHASES: PHASES, REQUESTS: REQUESTS, CLICK_MS: CLICK_MS, WARM_TRIES: WARM_TRIES,
+    MAX_LINE: MAX_LINE, MAX_LINES: MAX_LINES, PHASES: PHASES, COMMANDS: COMMANDS, REQUESTS: REQUESTS, CLICK_MS: CLICK_MS, WARM_TRIES: WARM_TRIES,
     request: request, feed: feed, readStatus: readStatus, readEvent: readEvent, readAck: readAck, view: view,
     decide: decide, isBusy: isBusy, pollDelay: pollDelay, retryDelay: retryDelay
   }

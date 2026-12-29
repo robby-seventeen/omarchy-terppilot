@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.robby-seventeen.terppilot",
   "name": "TerpPilot Bar",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "robby-seventeen",
   "license": "MIT",
   "description": "Unofficial. Shows what TerpPilot is doing and controls it from the bar.",

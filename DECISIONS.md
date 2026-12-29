@@ -41,3 +41,8 @@
 | 2026-12-29 | While subscribed, clicks decide on the pushed state and send at once; poll fallback keeps its status read | The stream is already newer than a separate status request, and the extra read only added a race |
 | 2026-12-29 | Stop and decline carries the question's asked time and is not sent if the question changed | A click must not decline a different question that took the old one's place |
 | 2026-12-29 | Path probes use `/usr/bin/test` instead of `FileView` content loads | `FileView` reads whole files; checking existence needs only stat |
+| 2026-12-29 | Talk and Mute carry `want`; Talk, Mute, and Stop carry `expect` (`open`, `muted`, `asked`); TerpPilot checks them on its own loop before acting | A state change after a click must not reverse a toggle or dismiss another question. Older versions ignore unknown fields |
+| 2026-12-29 | `asked` is kept only while a question is open and finite; a decline needs both the click and status identity and equal values | A missing identifier must fail closed, not decline whichever question is open |
+| 2026-12-29 | Version 0.3.0 | The plugin now sends checked actions and refuses unguarded ones |
+| 2026-12-29 | Require `guards: true` in status before sending Talk, Mute, or Stop; otherwise show refused and send nothing | Old TerpPilot ignores the fields, so sending would keep the race; refusing is the only fail-closed choice |
+| 2026-12-29 | Stop and decline is refused when the question is already gone; plain Stop is unchanged | A decline click must not halt a job the question was just approved for |

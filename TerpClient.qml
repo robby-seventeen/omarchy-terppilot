@@ -49,6 +49,8 @@ Item {
 
   // A question is open, so the click was not sent.
   signal questionOpen()
+  // A notice needs to be seen, so the popup can open.
+  signal noticeRaised()
 
   function act(command, want, declines) {
     if (!connected || intents.length >= 4) return
@@ -107,23 +109,24 @@ Item {
     send("subscribe")
   }
 
-  function send(command) {
-    var line = Protocol.request(command)
-    if (line === "") return
+  function send(command, intent, status) {
+    var line = Protocol.request(command, intent, status)
+    if (line === "") return false
     waiting = command
     replyTimer.restart()
     socket.write(line)
     socket.flush()
+    return true
   }
 
   // While subscribed, commands take a second connection because the stream is read-only.
-  function sendCmd(command) {
-    var line = Protocol.request(command)
-    if (line === "") return
+  function sendCmd(command, line) {
+    if (line === "") return false
     cmdWaiting = command
     cmdTimer.restart()
     cmdSocket.write(line)
     cmdSocket.flush()
+    return true
   }
 
   function cmdTurn() {
@@ -136,6 +139,12 @@ Item {
       if (cmdSettling && (intent.command === "talk" || intent.command === "mute")) return
       const what = Protocol.decide(intent, status, Date.now())
       if (what === "send") {
+        const line = Protocol.request(intent.command, intent, status)
+        if (line === "") {
+          intents = intents.slice(1)
+          notice = "refused"
+          continue
+        }
         if (!cmdSocket.connected) {
           cmdSocket.path = socketPath
           cmdSocket.connected = true
@@ -148,7 +157,7 @@ Item {
           cmdSettleField = intent.command === "talk" ? "open" : "muted"
           cmdSettleFrom = status[cmdSettleField]
         }
-        sendCmd(intent.command)
+        sendCmd(intent.command, line)
         return
       }
       intents = intents.slice(1)
@@ -385,12 +394,11 @@ Item {
       intents = intents.slice(1)
       const what = Protocol.decide(intent, next, Date.now())
       if (what === "send") {
-        send(intent.command)
-        return true
-      }
-      if (what === "refuse") notice = "refused"
-      if (what === "late") notice = "late"
-      if (what === "ask") questionOpen()
+        if (send(intent.command, intent, next)) return true
+        notice = "refused"
+      } else if (what === "refuse") notice = "refused"
+      else if (what === "late") notice = "late"
+      else if (what === "ask") questionOpen()
     }
     schedule(intents.length > 0 ? 0 : undefined)
     return true
@@ -411,8 +419,12 @@ Item {
   }
   // A notice is about the click before it, so it does not wait for a later look.
   onNoticeChanged: {
-    if (notice !== "") noticeTimer.restart()
-    else noticeTimer.stop()
+    if (notice !== "") {
+      noticeTimer.restart()
+      noticeRaised()
+    } else {
+      noticeTimer.stop()
+    }
   }
   onSocketPathChanged: if (complete) {
     leaveLive()
